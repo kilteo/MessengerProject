@@ -1,23 +1,18 @@
-﻿using System.Text;
+﻿using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.IO;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
-using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using System.Windows.Navigation;
-using System.Windows.Shapes;
-using System.Net.Sockets;
-using System.Windows.Xps.Serialization;
-using System.Text.Json.Serialization;
-using System.Text.Json;
-using System.Globalization;
-using System.IO;
-using System.Windows.Threading;
-
-
-
 
 namespace MessengerClient
 {
@@ -25,89 +20,413 @@ namespace MessengerClient
     {
         public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
         {
-            if (value is bool isMine && isMine == true)
+            if (value is bool isMine && isMine)
                 return HorizontalAlignment.Right;
             return HorizontalAlignment.Left;
         }
         public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
-        {
-            throw new NotImplementedException();
-        }
+            => throw new NotImplementedException();
     }
 
     public class MessageBackgroundConverter : IValueConverter
     {
         public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
         {
-            if (value is bool isMine && isMine == true)
+            if (value is bool isMine && isMine)
                 return new SolidColorBrush((Color)ColorConverter.ConvertFromString("#D9FDD3"));
             return Brushes.White;
         }
         public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
-        {
-            throw new NotImplementedException();
-        }
+            => throw new NotImplementedException();
     }
-    /// <summary>
-    /// Interaction logic for MainWindow.xaml
-    /// </summary>
+
     public partial class MainWindow : Window
     {
         private const string ServerIp = "127.0.0.1";
         private const int ServerPort = 10000;
+
         public int CurrentUserId;
-        private DispatcherTimer chatRefreshTimer;
+        private string _myPublicKeyXml;
+        private string _myPrivateKeyXml;
+
+        // Постоянное TCP-соединение (Persistent Connection)
+        private TcpClient _client;
+        private StreamReader _reader;
+        private StreamWriter _writer;
+        private bool _isConnected = false;
+
+        // Кэш публичных ключей собеседников: chat_id -> partnerPublicKeyXml
+        private Dictionary<int, string> _partnerPublicKeys = new Dictionary<int, string>();
+        // Очередь сообщений, ожидающих получения публичного ключа собеседника
+        private Dictionary<int, Queue<string>> _pendingOutgoingMessages = new Dictionary<int, Queue<string>>();
+
+        private ObservableCollection<MessageModel> _currentMessages = new ObservableCollection<MessageModel>();
+
         public MainWindow()
         {
             InitializeComponent();
-            List<ChatModel> myChats = new List<ChatModel>();
-            Chats.ItemsSource = myChats;
-            chatRefreshTimer = new DispatcherTimer();
-            chatRefreshTimer.Interval = TimeSpan.FromSeconds(1);
-            chatRefreshTimer.Tick += ChatRefreshTimer_Tick;
+            Chats.ItemsSource = new List<ChatModel>();
+            MessagesList.ItemsSource = _currentMessages;
         }
 
-        private void LoginButton_Click(object sender, RoutedEventArgs e)
+        // Подключение к серверу и запуск фонового прослушивания Push-пакетов
+        private async Task EnsureConnectedAsync()
         {
-            if (string.IsNullOrWhiteSpace(LoginBox.Text) || string.IsNullOrWhiteSpace(PasswordBox.Password) )
+            if (_isConnected && _client != null && _client.Connected)
+                return;
+
+            _client = new TcpClient();
+            await _client.ConnectAsync(ServerIp, ServerPort);
+            NetworkStream stream = _client.GetStream();
+            _reader = new StreamReader(stream, Encoding.UTF8);
+            _writer = new StreamWriter(stream, Encoding.UTF8) { AutoFlush = true };
+            _isConnected = true;
+
+            _ = Task.Run(ListenToServerAsync);
+        }
+
+        private async Task SendPacketAsync(string packet)
+        {
+            await EnsureConnectedAsync();
+            await _writer.WriteLineAsync(packet);
+        }
+
+        // Постоянный цикл чтения входящих команд и Push-сообщений от сервера
+        private async Task ListenToServerAsync()
+        {
+            try
             {
-                ErrorText.Text = "Введите данные во все поля!";
+                while (_isConnected)
+                {
+                    string line = await _reader.ReadLineAsync();
+                    if (line == null) break;
+
+                    string[] parts = line.Split(new char[] { '|' }, 3);
+                    string command = parts[0];
+
+                    Dispatcher.Invoke(() => HandleServerCommand(command, parts));
+                }
+            }
+            catch
+            {
+                _isConnected = false;
+            }
+        }
+
+        private async void HandleServerCommand(string command, string[] parts)
+        {
+            if (command == "LOGIN_SUCCESS")
+            {
+                var doc = JsonDocument.Parse(parts[1]).RootElement;
+                CurrentUserId = doc.GetProperty("user_id").GetInt32();
+                _myPublicKeyXml = doc.GetProperty("public_key").GetString();
+                string wrappedPrivateKey = doc.GetProperty("encrypted_private_key").GetString();
+
+                // Пробуем загрузить локальный ключ или восстановить его из облачного контейнера (Key Wrapping)
+                string keyPath = GetLocalKeyPath(CurrentUserId);
+                if (File.Exists(keyPath))
+                {
+                    _myPrivateKeyXml = File.ReadAllText(keyPath);
+                }
+                else
+                {
+                    _myPrivateKeyXml = CryptoService.UnwrapPrivateKey(wrappedPrivateKey, PasswordBox.Password.Trim());
+                    SaveLocalPrivateKey(CurrentUserId, _myPrivateKeyXml);
+                }
+
+                AuthScreen.Visibility = Visibility.Collapsed;
+                ChatScreen.Visibility = Visibility.Visible;
+                ErrorText.Text = "";
+                await SendPacketAsync($"GET_CHATS|{CurrentUserId}");
+            }
+            else if (command == "LOGIN_ERROR")
+            {
+                ErrorText.Text = "Неверный логин или пароль!";
+                PasswordBox.Clear();
+            }
+            else if (command == "REGISTER_SUCCESS")
+            {
+                CurrentUserId = int.Parse(parts[1]);
+                SaveLocalPrivateKey(CurrentUserId, _myPrivateKeyXml);
+
+                AuthScreen.Visibility = Visibility.Collapsed;
+                ChatScreen.Visibility = Visibility.Visible;
+                RegErrorText.Text = "";
+                await SendPacketAsync($"GET_CHATS|{CurrentUserId}");
+            }
+            else if (command == "REGISTER_ERROR")
+            {
+                string reason = parts.Length > 1 ? parts[1] : "Неизвестная ошибка";
+                RegErrorText.Text = "Ошибка: " + reason;
+                MessageBox.Show("Ошибка регистрации: " + reason);
+                RegPasswordBox.Clear();
+                RegPasswordCheckBox.Clear();
+            }
+            else if (command == "GET_CHATS_SUCCESS")
+            {
+                int? selectedChatId = (Chats.SelectedItem as ChatModel)?.Id;
+                var myChats = JsonSerializer.Deserialize<List<ChatModel>>(parts[1]);
+
+                // Показываем в превью списка чатов статус шифрования
+                foreach (var chat in myChats)
+                {
+                    if (!string.IsNullOrEmpty(chat.LastMessage) && chat.LastMessage.StartsWith("{"))
+                        chat.LastMessage = "Зашифрованное сообщение";
+                }
+
+                Chats.ItemsSource = myChats;
+                if (selectedChatId.HasValue)
+                {
+                    foreach (ChatModel item in Chats.Items)
+                    {
+                        if (item.Id == selectedChatId.Value)
+                        {
+                            Chats.SelectedItem = item;
+                            break;
+                        }
+                    }
+                }
+            }
+            else if (command == "PUBLIC_KEY_SUCCESS")
+            {
+                int chatId = int.Parse(parts[1]);
+                var doc = JsonDocument.Parse(parts[2]).RootElement;
+                string partnerKey = doc.GetProperty("public_key").GetString();
+                _partnerPublicKeys[chatId] = partnerKey;
+
+                // Если в очереди висели сообщения, ожидающие ключ собеседника — шифруем и отправляем
+                if (_pendingOutgoingMessages.TryGetValue(chatId, out var queue))
+                {
+                    while (queue.Count > 0)
+                    {
+                        string plainText = queue.Dequeue();
+                        await EncryptAndSendNowAsync(chatId, plainText, partnerKey);
+                    }
+                }
+            }
+            else if (command == "GET_MESSAGES_SUCCESS")
+            {
+                int chatId = int.Parse(parts[1]);
+                var history = JsonSerializer.Deserialize<List<MessageModel>>(parts[2]);
+                _currentMessages.Clear();
+
+                for (int i = 0; i < history.Count; i++)
+                {
+                    var msg = history[i];
+                    msg.IsMine = (msg.SenderId == CurrentUserId);
+                    msg.Text = CryptoService.DecryptMessage(msg.Text, _myPrivateKeyXml, msg.IsMine);
+
+                    bool isNewDay = (i == 0) || (msg.Time.Date != history[i - 1].Time.Date);
+                    FormatDateBanner(msg, isNewDay);
+                    _currentMessages.Add(msg);
+                }
+
+                if (_currentMessages.Count > 0)
+                    MessagesList.ScrollIntoView(_currentMessages[_currentMessages.Count - 1]);
+            }
+            else if (command == "NEW_MESSAGE_PUSH")
+            {
+                // Мгновенное получение нового сообщения от сервера без таймера!
+                var doc = JsonDocument.Parse(parts[1]).RootElement;
+                int incomingChatId = doc.GetProperty("chat_id").GetInt32();
+
+                if (Chats.SelectedItem is ChatModel selectedChat && selectedChat.Id == incomingChatId)
+                {
+                    var incomingMsg = new MessageModel
+                    {
+                        SenderId = doc.GetProperty("sender_id").GetInt32(),
+                        SenderName = doc.GetProperty("sender_name").GetString(),
+                        Text = doc.GetProperty("text").GetString(),
+                        Time = doc.GetProperty("time").GetDateTime(),
+                        IsMine = false
+                    };
+
+                    incomingMsg.Text = CryptoService.DecryptMessage(incomingMsg.Text, _myPrivateKeyXml, false);
+                    bool isNewDay = (_currentMessages.Count == 0) ||
+                                    (incomingMsg.Time.Date != _currentMessages[_currentMessages.Count - 1].Time.Date);
+                    FormatDateBanner(incomingMsg, isNewDay);
+
+                    _currentMessages.Add(incomingMsg);
+                    MessagesList.ScrollIntoView(incomingMsg);
+                }
+
+                await SendPacketAsync($"GET_CHATS|{CurrentUserId}");
+            }
+            else if (command == "CREATE_CHAT_RESULT")
+            {
+                string[] resParts = parts[1].Split('|');
+                if (resParts[0] == "SUCCESS" || resParts[0] == "CHAT_ALREADY_EXISTS")
+                {
+                    SearchUserBox.Text = "";
+                    await SendPacketAsync($"GET_CHATS|{CurrentUserId}");
+                }
+                else if (resParts[0] == "USER_NOT_FOUND")
+                    MessageBox.Show("Пользователь с таким логином не найден!");
+                else if (resParts[0] == "CANNOT_CHAT_WITH_SELF")
+                    MessageBox.Show("Нельзя создать чат с самим собой!");
+            }
+        }
+
+        private void FormatDateBanner(MessageModel msg, bool isNewDay)
+        {
+            if (isNewDay)
+            {
+                msg.DateBannerVisibility = Visibility.Visible;
+                if (msg.Time.Date == DateTime.Today)
+                    msg.DateBannerText = "Сегодня";
+                else if (msg.Time.Date == DateTime.Today.AddDays(-1))
+                    msg.DateBannerText = "Вчера";
+                else
+                    msg.DateBannerText = msg.Time.Date.ToString("d MMMM");
             }
             else
             {
-                string message;
-                message = ($"LOGIN|{LoginBox.Text.Trim()}|{PasswordBox.Password.Trim()}");
-                try
-                {
-                    TcpClient client = new TcpClient(ServerIp, ServerPort);
-                    NetworkStream stream = client.GetStream();
-                    byte[] data = Encoding.UTF8.GetBytes(message);
-                    stream.Write(data, 0, data.Length);
-                    byte[] buffer = new byte[1024];
-                    int byteRead = stream.Read(buffer, 0, buffer.Length);
-                    string responce = Encoding.UTF8.GetString(buffer, 0, byteRead);
-                    string[] parts = responce.Split('|');
-                    if (parts[0] == "SUCCESS")
-                    {
-                        AuthScreen.Visibility = Visibility.Collapsed;
-                        ChatScreen.Visibility = Visibility.Visible;
-                        ErrorText.Text = "";
-                        CurrentUserId = int.Parse(parts[1]);
-                        LoadMyChats();
-                        chatRefreshTimer.Start();
+                msg.DateBannerVisibility = Visibility.Collapsed;
+            }
+        }
 
-                    }
-                    else
-                    {
-                        ErrorText.Text = "Неверный логин или пароль!";
-                        PasswordBox.Clear();
-                    }
-                    client.Close();
-                }
-                catch (Exception ex)
+        private string GetLocalKeyPath(int userId)
+        {
+            string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Keys");
+            Directory.CreateDirectory(dir);
+            return Path.Combine(dir, $"private_key_{userId}.xml");
+        }
+
+        private void SaveLocalPrivateKey(int userId, string privateKeyXml)
+        {
+            File.WriteAllText(GetLocalKeyPath(userId), privateKeyXml);
+        }
+
+        private async void LoginButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (string.IsNullOrWhiteSpace(LoginBox.Text) || string.IsNullOrWhiteSpace(PasswordBox.Password))
+            {
+                ErrorText.Text = "Введите данные во все поля!";
+                return;
+            }
+
+            try
+            {
+                await SendPacketAsync($"LOGIN|{LoginBox.Text.Trim()}|{PasswordBox.Password.Trim()}");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка подключения: " + ex.Message);
+            }
+        }
+
+        private async void RegistrationButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (string.IsNullOrWhiteSpace(RegLoginBox.Text) || string.IsNullOrWhiteSpace(RegNameBox.Text) ||
+                string.IsNullOrWhiteSpace(RegPasswordBox.Password) || string.IsNullOrWhiteSpace(RegPasswordCheckBox.Password))
+            {
+                RegErrorText.Text = "Введите данные во все поля!";
+                return;
+            }
+
+            if (RegPasswordBox.Password != RegPasswordCheckBox.Password)
+            {
+                RegErrorText.Text = "Пароли не совпадают!";
+                return;
+            }
+
+            try
+            {
+                string password = RegPasswordBox.Password.Trim();
+                // Генерируем пару RSA-2048 и упаковываем приватный ключ мастер-паролем (Key Wrapping)
+                var keys = CryptoService.GenerateRsaKeys();
+                _myPublicKeyXml = keys.PublicKeyXml;
+                _myPrivateKeyXml = keys.PrivateKeyXml;
+                string wrappedPrivateKey = CryptoService.WrapPrivateKey(_myPrivateKeyXml, password);
+
+                string packet = $"REGISTER|{RegLoginBox.Text.Trim()}|{password}|{RegNameBox.Text.Trim()}|{_myPublicKeyXml}|{wrappedPrivateKey}";
+                await SendPacketAsync(packet);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка подключения: " + ex.Message);
+            }
+        }
+
+        private async void Chats_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (Chats.SelectedItem is ChatModel selectedChat)
+            {
+                CurrentChatTittle.Visibility = Visibility.Visible;
+                MessagesList.Visibility = Visibility.Visible;
+                MessageInputPanel.Visibility = Visibility.Visible;
+                CurrentChatTittle.Text = selectedChat.Title;
+
+                // Запрашиваем историю и публичный ключ собеседника (если его еще нет в кэше)
+                if (!_partnerPublicKeys.ContainsKey(selectedChat.Id))
                 {
-                    MessageBox.Show("Ошибка подключения: " + ex.Message);
+                    await SendPacketAsync($"GET_PUBLIC_KEY|{selectedChat.Id}|{CurrentUserId}");
                 }
+                await SendPacketAsync($"GET_MESSAGES|{selectedChat.Id}");
+            }
+        }
+
+        private async void SendMessageToServer()
+        {
+            if (string.IsNullOrWhiteSpace(MessageInputBox.Text))
+                return;
+
+            if (Chats.SelectedItem is ChatModel selectedChat)
+            {
+                string plainText = MessageInputBox.Text.Trim();
+                MessageInputBox.Text = "";
+
+                if (_partnerPublicKeys.TryGetValue(selectedChat.Id, out string partnerPublicKey))
+                {
+                    await EncryptAndSendNowAsync(selectedChat.Id, plainText, partnerPublicKey);
+                }
+                else
+                {
+                    // Если публичный ключ еще не пришел с сервера — ставим в очередь и запрашиваем ключ
+                    if (!_pendingOutgoingMessages.ContainsKey(selectedChat.Id))
+                        _pendingOutgoingMessages[selectedChat.Id] = new Queue<string>();
+
+                    _pendingOutgoingMessages[selectedChat.Id].Enqueue(plainText);
+                    await SendPacketAsync($"GET_PUBLIC_KEY|{selectedChat.Id}|{CurrentUserId}");
+                }
+            }
+        }
+
+        private async Task EncryptAndSendNowAsync(int chatId, string plainText, string partnerPublicKey)
+        {
+            // Шифруем сообщение (Цифровой конверт: AES-256 + RSA-2048)
+            string encryptedEnvelopeJson = CryptoService.EncryptMessage(plainText, partnerPublicKey, _myPublicKeyXml);
+            await SendPacketAsync($"SEND_MESSAGE|{chatId}|{CurrentUserId}|{encryptedEnvelopeJson}");
+
+            // Сразу отображаем свое сообщение в окне чата
+            var myMsg = new MessageModel
+            {
+                SenderId = CurrentUserId,
+                Text = plainText,
+                Time = DateTime.Now,
+                IsMine = true
+            };
+            bool isNewDay = (_currentMessages.Count == 0) ||
+                            (myMsg.Time.Date != _currentMessages[_currentMessages.Count - 1].Time.Date);
+            FormatDateBanner(myMsg, isNewDay);
+            _currentMessages.Add(myMsg);
+            MessagesList.ScrollIntoView(myMsg);
+
+            await SendPacketAsync($"GET_CHATS|{CurrentUserId}");
+        }
+
+        private async void CreateChatButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (string.IsNullOrWhiteSpace(SearchUserBox.Text))
+                return;
+
+            try
+            {
+                await SendPacketAsync($"CREATE_CHAT|{CurrentUserId}|{SearchUserBox.Text.Trim()}");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка при создании чата: " + ex.Message);
             }
         }
 
@@ -117,55 +436,6 @@ namespace MessengerClient
             RegisterPanel.Visibility = Visibility.Visible;
             LoginBox.Clear();
             PasswordBox.Clear();
-        }
-
-        private void RegistrationButton_Click(object sender, RoutedEventArgs e)
-        {
-            if ( string.IsNullOrWhiteSpace(RegLoginBox.Text)==true || string.IsNullOrWhiteSpace(RegNameBox.Text) || string.IsNullOrWhiteSpace(RegPasswordBox.Password) || string.IsNullOrWhiteSpace(RegPasswordCheckBox.Password) )
-            {
-                RegErrorText.Text = "Введите данные во все поля!";
-            }
-            
-            else if (RegPasswordBox.Password == RegPasswordCheckBox.Password)
-            {
-                string message;
-                message = ($"REGISTER|{RegLoginBox.Text.Trim()}|{RegPasswordBox.Password.Trim()}|{RegNameBox.Text.Trim()}");
-                try
-                {
-                    TcpClient client = new TcpClient(ServerIp,ServerPort);
-                    NetworkStream stream = client.GetStream();
-                    byte[] data = Encoding.UTF8.GetBytes(message);
-                    stream.Write(data, 0, data.Length);
-                    byte[] buffer = new byte[1024];
-                    int byteRead = stream.Read(buffer, 0, buffer.Length);
-                    string responce = Encoding.UTF8.GetString(buffer, 0, byteRead);
-                    string[] parts = responce.Split('|');
-                    if (parts[0] == "SUCCESS")
-                    {
-                        AuthScreen.Visibility = Visibility.Collapsed;
-                        ChatScreen.Visibility = Visibility.Visible;
-                        ErrorText.Text = "";
-                        CurrentUserId = int.Parse(parts[1]);
-                        LoadMyChats();
-                        chatRefreshTimer.Start();
-                    }
-                    else
-                    {
-                        RegErrorText.Text = "Данный логин занят!";
-                        RegPasswordBox.Clear();
-                        RegPasswordCheckBox.Clear();
-                    }
-                    client.Close();
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show("Ошибка подключения: " + ex.Message);
-                }
-            }
-            else
-            {
-                RegErrorText.Text = "Пароли не совпадают!";
-            }
         }
 
         private void RegLoginButton_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -178,307 +448,31 @@ namespace MessengerClient
             RegPasswordCheckBox.Clear();
         }
 
-
-        public class ChatModel
-        {
-            [JsonPropertyName("chat_id")]
-            public int Id { get; set; }
-            [JsonPropertyName("name")] 
-            public string Title { get; set; }
-            [JsonPropertyName("last_message")]
-            public string LastMessage { get; set; }
-            [JsonPropertyName("sent_at")] 
-            public string Date { get; set; }
-        }
-
-        public class MessageModel
-        {
-            [JsonPropertyName("sender_id")]
-            public int SenderId { get; set; } 
-            [JsonPropertyName("sender_name")]
-            public string SenderName { get; set; }
-            [JsonPropertyName("text")]
-            public string Text { get; set; }
-            [JsonPropertyName("time")]
-            public DateTime Time { get; set; }
-            public bool IsMine { get; set; }
-            public string DateBannerText { get; set; }
-            public Visibility DateBannerVisibility { get; set; } = Visibility.Collapsed;
-        }
-
-
-
-        private void Chats_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        {
-            if (Chats.SelectedItem is ChatModel selectedChat)
-            {
-                CurrentChatTittle.Visibility = Visibility.Visible;
-                MessagesList.Visibility = Visibility.Visible;
-                MessageInputPanel.Visibility = Visibility.Visible;
-                CurrentChatTittle.Text = selectedChat.Title;
-                LoadChatHistory(selectedChat.Id);
-            }
-        }
-
         private void MessageInputBox_TextChanged(object sender, TextChangedEventArgs e)
         {
-            if (string.IsNullOrEmpty(MessageInputBox.Text))
-            {
-                PlaceholderText.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                PlaceholderText.Visibility = Visibility.Collapsed;
-            }
-            if (string.IsNullOrWhiteSpace(MessageInputBox.Text))
-            {
-                SendCustomButton.Visibility = Visibility.Collapsed;
-            }
-            else
-            {
-                SendCustomButton.Visibility = Visibility.Visible;
-            }
+            PlaceholderText.Visibility = string.IsNullOrEmpty(MessageInputBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+            SendCustomButton.Visibility = string.IsNullOrWhiteSpace(MessageInputBox.Text) ? Visibility.Collapsed : Visibility.Visible;
         }
 
-        private void LoadChatHistory(int chatId)
-        {
-            try
-            {
-                TcpClient client = new TcpClient(ServerIp, ServerPort);
-                NetworkStream stream = client.GetStream();
+        private void SendCustomButton_MouseLeftButtonDown(object sender, MouseButtonEventArgs e) => SendMessageToServer();
 
-                string request = "GET_MESSAGES|" + chatId;
-                byte[] data = Encoding.UTF8.GetBytes(request);
-                stream.Write(data, 0, data.Length);
-
-                byte[] buffer = new byte[8192];
-                int bytesRead = stream.Read(buffer, 0, buffer.Length);
-                string response = Encoding.UTF8.GetString(buffer, 0, bytesRead);
-
-                string[] parts = response.Split(new char[] { '|' }, 2);
-                if (parts[0] == "GET_MESSAGES_SUCCESS")
-                {
-                    string json = parts[1];
-                    List<MessageModel> history = JsonSerializer.Deserialize<List<MessageModel>>(json);
-                    for (int i = 0; i < history.Count; i++)
-                    {
-                        var currentMsg = history[i];
-                        if (currentMsg.SenderId == CurrentUserId)
-                        {
-                            currentMsg.IsMine = true;
-                        }
-                        bool isNewDay = false;
-                        if (i == 0)
-                        {
-                            isNewDay = true;
-                        }
-                        else
-                        {
-                            if (currentMsg.Time.Date != history[i - 1].Time.Date)
-                            {
-                                isNewDay = true;
-                            }
-                        }
-
-                        if (isNewDay)
-                        {
-                            currentMsg.DateBannerVisibility = Visibility.Visible;
-                            DateTime msgDate = currentMsg.Time.Date;
-
-                            if (msgDate == DateTime.Today)
-                            {
-                                currentMsg.DateBannerText = "Сегодня";
-                            }
-                            else if (msgDate == DateTime.Today.AddDays(-1))
-                            {
-                                currentMsg.DateBannerText = "Вчера";
-                            }
-                            else
-                            {
-                                currentMsg.DateBannerText = msgDate.ToString("d MMMM");
-                            }
-                        }
-                        else
-                        {
-                            currentMsg.DateBannerVisibility = Visibility.Collapsed;
-                        }
-                    }
-
-                    MessagesList.ItemsSource = history;
-                    if (history.Count > 0)
-                    {
-                        MessagesList.ScrollIntoView(history[history.Count - 1]);
-                    }
-                }
-
-                client.Close();
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("Ошибка при загрузке сообщений: " + ex.Message);
-            }
-        }
-        private void SendMessageToServer()
-        {
-            if (string.IsNullOrWhiteSpace(MessageInputBox.Text))
-            {
-                return;
-            }
-            if (Chats.SelectedItem is ChatModel selectedChat)
-            {
-                string message = $"SEND_MESSAGE|{selectedChat.Id}|{CurrentUserId}|{MessageInputBox.Text.Trim()}";
-
-                try
-                {
-                    TcpClient client = new TcpClient(ServerIp,ServerPort);
-                    NetworkStream stream = client.GetStream();
-
-                    byte[] data = Encoding.UTF8.GetBytes(message);
-                    stream.Write(data, 0, data.Length);
-
-                    byte[] buffer = new byte[8192];
-                    int bytesRead = stream.Read(buffer, 0, buffer.Length);
-                    string response = Encoding.UTF8.GetString(buffer, 0, bytesRead);
-                    string[] parts = response.Split(new char[] { '|' }, 2);
-                    if (parts[0] == "SEND_MESSAGE_SUCCESS")
-                    {
-                        MessageInputBox.Text = ""; 
-                        LoadChatHistory(selectedChat.Id); 
-                    }
-
-                    client.Close();
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show("Ошибка при отправке сообщений: " + ex.Message);
-                }
-            }
-        }
-        private void SendCustomButton_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
-        {
-            SendMessageToServer();
-        }
         private void MessageInputBox_KeyDown(object sender, KeyEventArgs e)
         {
             if (e.Key == Key.Enter)
-            {
                 SendMessageToServer();
-            }
         }
 
-        private void CreateChatButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (string.IsNullOrWhiteSpace(SearchUserBox.Text))
-            {
-                return;
-            }
-            else
-            {
-                string message = $"CREATE_CHAT|{CurrentUserId}|{SearchUserBox.Text.Trim()}";
-                try
-                {
-                    TcpClient client = new TcpClient(ServerIp, ServerPort);
-                    NetworkStream stream = client.GetStream();
-                    byte[] data = Encoding.UTF8.GetBytes(message);
-                    stream.Write(data, 0, data.Length);
-                    byte[] buffer = new byte[8192];
-                    int bytesRead = stream.Read(buffer, 0, buffer.Length);
-                    string response = Encoding.UTF8.GetString(buffer, 0, bytesRead);
-                    string[] parts = response.Split('|');
-                    if (parts[1] == "SUCCESS" || parts[1] == "CHAT_ALREADY_EXISTS")
-                    {
-                        SearchUserBox.Text = "";
-                        LoadMyChats(); 
-
-                        if (parts.Length > 2 && int.TryParse(parts[2], out int targetChatId))
-                        {
-                            foreach (ChatModel chat in Chats.Items)
-                            {
-                                if (chat.Id == targetChatId)
-                                {
-                                    Chats.SelectedItem = chat;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    else if (parts[1] == "USER_NOT_FOUND")
-                    {
-                        MessageBox.Show("Пользователь с таким логином не найден!");
-                    }
-                    else if (parts[1] == "CANNOT_CHAT_WITH_SELF")
-                    {
-                        MessageBox.Show("Нельзя создать чат с самим собой!");
-                    }
-                    client.Close();
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show("Ошибка при создании чата: " + ex.Message);
-                }
-            }
-        }
-
-        private void LoadMyChats()
-        {
-            try
-            {
-                int? selectedChatId = null;
-                if (Chats.SelectedItem is ChatModel currentChat)
-                {
-                    selectedChatId = currentChat.Id;
-                }
-                TcpClient client = new TcpClient(ServerIp, ServerPort);
-                NetworkStream stream = client.GetStream();
-                byte[] chat = Encoding.UTF8.GetBytes("GET_USERS|" + CurrentUserId.ToString());
-                stream.Write(chat, 0, chat.Length);
-                byte[] chatsBuffer = new byte[8192];
-                int byteChats = stream.Read(chatsBuffer, 0, chatsBuffer.Length);
-                string chatt = Encoding.UTF8.GetString(chatsBuffer, 0, byteChats);
-                string[] chatParts = chatt.Split(new char[] { '|' }, 2);
-                if (chatParts[0] == "GET_USERS_SUCCESS")
-                {
-                    string json = chatParts[1];
-                    List<ChatModel> myChats = JsonSerializer.Deserialize<List<ChatModel>>(json);
-                    Chats.ItemsSource = myChats;
-                    if (selectedChatId != null)
-                    {
-                        foreach (ChatModel item in Chats.Items)
-                        {
-                            if (item.Id == selectedChatId.Value)
-                            {
-                                Chats.SelectedItem = item;
-                                break;
-                            }
-                        }
-                    }
-                }
-                client.Close();
-            }
-            catch (Exception ex)
-            {
-                
-            }
-        }
-
-        private void ChatRefreshTimer_Tick (object sender, EventArgs e)
-        {
-            LoadMyChats();
-
-            if (Chats.SelectedItem is ChatModel selectedChat)
-            {
-                LoadChatHistory(selectedChat.Id);
-            }
-        }
         private void Logout_Click(object sender, RoutedEventArgs e)
         {
-            if (chatRefreshTimer != null)
-            {
-                chatRefreshTimer.Stop();
-            }
+            _isConnected = false;
+            _client?.Close();
+            _partnerPublicKeys.Clear();
+            _currentMessages.Clear();
+
             CurrentUserId = 0;
+            _myPrivateKeyXml = null;
+            _myPublicKeyXml = null;
             Chats.ItemsSource = null;
-            MessagesList.ItemsSource = null;
             CurrentChatTittle.Text = "";
 
             CurrentChatTittle.Visibility = Visibility.Collapsed;
@@ -492,5 +486,31 @@ namespace MessengerClient
             AuthScreen.Visibility = Visibility.Visible;
         }
 
-    }   
+        public class ChatModel
+        {
+            [JsonPropertyName("chat_id")]
+            public int Id { get; set; }
+            [JsonPropertyName("name")]
+            public string Title { get; set; }
+            [JsonPropertyName("last_message")]
+            public string LastMessage { get; set; }
+            [JsonPropertyName("sent_at")]
+            public string Date { get; set; }
+        }
+
+        public class MessageModel
+        {
+            [JsonPropertyName("sender_id")]
+            public int SenderId { get; set; }
+            [JsonPropertyName("sender_name")]
+            public string SenderName { get; set; }
+            [JsonPropertyName("text")]
+            public string Text { get; set; }
+            [JsonPropertyName("time")]
+            public DateTime Time { get; set; }
+            public bool IsMine { get; set; }
+            public string DateBannerText { get; set; }
+            public Visibility DateBannerVisibility { get; set; } = Visibility.Collapsed;
+        }
+    }
 }
